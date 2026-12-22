@@ -1,0 +1,1051 @@
+--[[
+	Blox Fruits server list / server hop  (standalone, no other files needed)
+
+	- Data comes from nighthub.site: every island, event and boss server. Click "Join" to hop there.
+	- The list only holds server references. The JobId is requested when you click "Join"
+	  (free mode allows about 120 per hour per network).
+	- The API requires: UserId, display name, PlaceId, JobId, HWID, plus this server's player count and events.
+	- Save this file as serverhop.lua in your executor's workspace folder to reopen it after each hop.
+]]
+
+local Config = {
+	Key = "",                -- Night Hub premium key, leave empty if you have none
+	Refresh = 30,            -- auto refresh interval in seconds, minimum 15
+	MaxRows = 400,           -- most rows shown in the list
+	ToggleKey = Enum.KeyCode.RightControl,
+	File = "serverhop.lua",  -- file name used to reopen after a hop
+}
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local TweenService = game:GetService("TweenService")
+local UIS = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+
+while not Players.LocalPlayer do task.wait() end
+local LocalPlayer = Players.LocalPlayer
+
+local genv = (getgenv and getgenv()) or _G
+if genv.RJRServerHop then pcall(genv.RJRServerHop.Destroy) end
+
+local App = { Alive = true, Conns = {} }
+genv.RJRServerHop = App
+
+local function On(signal, fn)
+	local c = signal:Connect(fn)
+	App.Conns[#App.Conns + 1] = c
+	return c
+end
+
+--------------------------------------------------------------------------
+-- Events: Api is the name the API uses, the other fields detect the event in this server
+--------------------------------------------------------------------------
+local EVENTS = {
+	{ Api = "Mirage Island",   Title = "Mirage Island",       Group = "Island", Island = "MysticIsland" },
+	{ Api = "Kitsune Island",  Title = "Kitsune Island",      Group = "Island", Island = "KitsuneIsland" },
+	{ Api = "Prehistoric",     Title = "Prehistoric Island",  Group = "Island", Island = "PrehistoricIsland" },
+	{ Api = "Full Moon",       Title = "Full Moon",           Group = "Island", Moon = "9709149431", NightOnly = true },
+	{ Api = "Near Full Moon",  Title = "Near Full Moon",      Group = "Island", Moon = "9709149052" },
+	{ Api = "Legendary Sword", Title = "Legendary Sword",     Group = "Island", Sword = true },
+	{ Api = "Legendary Haki",  Title = "Legendary Haki",      Group = "Island" },
+	{ Api = "Pirate Raid",     Title = "Pirate Raid",         Group = "Island", Raid = true },
+	{ Api = "Fruit",           Title = "Fruit",               Group = "Island", Fruit = true },
+	{ Api = "Berry",           Title = "Berry",               Group = "Island" },
+
+	{ Api = "Dough King",      Title = "Dough King",          Group = "Boss", Names = { "Dough King" } },
+	{ Api = "rip_indra",       Title = "Rip Indra",           Group = "Boss", Names = { "rip_indra", "rip_indra True Form" } },
+	{ Api = "Cake Prince",     Title = "Cake Prince",         Group = "Boss", Names = { "Cake Prince" } },
+	{ Api = "Soul Reaper",     Title = "Soul Reaper",         Group = "Boss", Names = { "Soul Reaper" } },
+	{ Api = "Tyrant",          Title = "Tyrant of the Skies", Group = "Boss", Names = { "Tyrant of the Skies" } },
+	{ Api = "Elite Hunter",    Title = "Elite Hunter",        Group = "Boss", Names = { "Urban", "Deandre", "Diablo" } },
+	{ Api = "Darkbeard",       Title = "Darkbeard",           Group = "Boss", Names = { "Darkbeard" } },
+	{ Api = "Cursed Captain",  Title = "Cursed Captain",      Group = "Boss", Names = { "Cursed Captain" } },
+	{ Api = "Cake Queen",      Title = "Cake Queen",          Group = "Boss", Names = { "Cake Queen" } },
+	{ Api = "Factory",         Title = "Factory",             Group = "Boss", Names = { "Core" } },
+	{ Api = "Order",           Title = "Order",               Group = "Boss", Names = { "Order" } },
+	{ Api = "Saber Expert",    Title = "Saber Expert",        Group = "Boss", Names = { "Saber Expert" } },
+	{ Api = "The Saw",         Title = "The Saw",             Group = "Boss", Names = { "The Saw" } },
+	{ Api = "Greybeard",       Title = "Greybeard",           Group = "Boss", Names = { "Greybeard" } },
+}
+
+local EventByApi = {}
+for _, e in ipairs(EVENTS) do EventByApi[string.lower(e.Api)] = e end
+
+--------------------------------------------------------------------------
+-- Crypto: SHA-256 / HMAC / keystream XOR
+-- payload = nonce (24 hex chars) .. first 32 chars of the HMAC .. hex(plaintext xor keystream)
+--------------------------------------------------------------------------
+local Crypto = {}
+do
+	local band, bnot, bxor = bit32.band, bit32.bnot, bit32.bxor
+	local rrotate, rshift = bit32.rrotate, bit32.rshift
+	local MOD = 4294967296
+
+	local K = {
+		0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+		0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+		0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+		0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+		0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+		0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+		0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+		0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+	}
+
+	-- spread large payloads over several frames to avoid stutter
+	local since = 0
+	local function Breathe()
+		if os.clock() - since < 0.004 then return end
+		task.wait()
+		since = os.clock()
+	end
+
+	local function Sha(msg)
+		local bits = #msg * 8
+		msg = msg .. "\128" .. string.rep("\0", (55 - #msg) % 64)
+			.. string.pack(">I4I4", math.floor(bits / MOD), bits % MOD)
+		local h1, h2, h3, h4 = 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
+		local h5, h6, h7, h8 = 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+		local w = {}
+		for chunk = 1, #msg, 64 do
+			Breathe()
+			for i = 1, 16 do
+				local v = string.unpack(">I4", msg, chunk + (i - 1) * 4)
+				w[i] = v
+			end
+			for i = 17, 64 do
+				local x, y = w[i - 15], w[i - 2]
+				local s0 = bxor(rrotate(x, 7), rrotate(x, 18), rshift(x, 3))
+				local s1 = bxor(rrotate(y, 17), rrotate(y, 19), rshift(y, 10))
+				w[i] = (w[i - 16] + s0 + w[i - 7] + s1) % MOD
+			end
+			local a, b, c, d, e, f, g, h = h1, h2, h3, h4, h5, h6, h7, h8
+			for i = 1, 64 do
+				local s1 = bxor(rrotate(e, 6), rrotate(e, 11), rrotate(e, 25))
+				local ch = bxor(band(e, f), band(bnot(e), g))
+				local t1 = (h + s1 + ch + K[i] + w[i]) % MOD
+				local s0 = bxor(rrotate(a, 2), rrotate(a, 13), rrotate(a, 22))
+				local maj = bxor(band(a, b), band(a, c), band(b, c))
+				h, g, f, e = g, f, e, (d + t1) % MOD
+				d, c, b, a = c, b, a, (t1 + s0 + maj) % MOD
+			end
+			h1, h2, h3, h4 = (h1 + a) % MOD, (h2 + b) % MOD, (h3 + c) % MOD, (h4 + d) % MOD
+			h5, h6, h7, h8 = (h5 + e) % MOD, (h6 + f) % MOD, (h7 + g) % MOD, (h8 + h) % MOD
+		end
+		return string.pack(">I4I4I4I4I4I4I4I4", h1, h2, h3, h4, h5, h6, h7, h8)
+	end
+
+	local function Hex(s)
+		return (string.gsub(s, ".", function(c) return string.format("%02x", string.byte(c)) end))
+	end
+
+	local function Xor(a, b)
+		local out = {}
+		for i = 1, #a do
+			if i % 4096 == 0 then Breathe() end
+			out[i] = string.char(bxor(string.byte(a, i), string.byte(b, i)))
+		end
+		return table.concat(out)
+	end
+
+	local function Hmac(key, msg)
+		key = key .. string.rep("\0", 64 - #key)
+		local inner = Sha(Xor(key, string.rep("\54", 64)) .. msg)
+		return Hex(Sha(Xor(key, string.rep("\92", 64)) .. inner))
+	end
+
+	local function Stream(key, nonce, len)
+		local out = {}
+		for i = 0, math.ceil(len / 32) - 1 do
+			out[#out + 1] = Sha(key .. nonce .. string.format("%d", i))
+		end
+		return string.sub(table.concat(out), 1, len)
+	end
+
+	function Crypto.Random(bytes)
+		local seed = HttpService:GenerateGUID(false) .. LocalPlayer.UserId .. game.JobId .. os.clock()
+		return string.sub(Hex(Sha(seed)), 1, bytes * 2)
+	end
+
+	function Crypto.Seal(key, text)
+		local nonce = Crypto.Random(12)
+		local cipher = Hex(Xor(text, Stream(key, nonce, #text)))
+		return nonce .. string.sub(Hmac(key, nonce .. cipher), 1, 32) .. cipher
+	end
+
+	-- returns nil when the check fails or the format is wrong
+	function Crypto.Open(key, data)
+		if type(data) ~= "string" or #data < 56 then return nil end
+		local nonce, mac, cipher = string.sub(data, 1, 24), string.sub(data, 25, 56), string.sub(data, 57)
+		if string.sub(Hmac(key, nonce .. cipher), 1, 32) ~= mac then return nil end
+		local raw = string.gsub(cipher, "%x%x", function(h) return string.char(tonumber(h, 16)) end)
+		local ok, res = pcall(HttpService.JSONDecode, HttpService, Xor(raw, Stream(key, nonce, #raw)))
+		return ok and res or nil
+	end
+
+	function Crypto.ShaHex(s) return Hex(Sha(s)) end
+	Crypto.Hmac = Hmac
+
+	local masked = {
+		99, 57, 107, 60, 109, 59, 105, 63, 111, 62, 104, 56, 98, 106, 110, 108,
+		60, 59, 106, 57, 99, 107, 63, 109, 62, 110, 56, 108, 105, 98, 111, 104,
+		107, 109, 98, 63, 59, 104, 57, 60, 108, 56, 99, 111, 62, 105, 106, 107,
+		63, 110, 60, 98, 104, 59, 109, 57, 105, 56, 107, 62, 108, 63, 110, 99,
+	}
+	for i, v in ipairs(masked) do masked[i] = string.char(bxor(v, 90)) end
+	Crypto.AppKey = table.concat(masked)
+end
+
+--------------------------------------------------------------------------
+-- This server: the API only returns the full list after an honest report of the current server
+--------------------------------------------------------------------------
+local function CurrentSea()
+	return tonumber(string.match(tostring(workspace:GetAttribute("MAP")), "%d")) or 0
+end
+
+local function AliveMobs()
+	local out = {}
+	for _, root in ipairs({ workspace:FindFirstChild("Enemies") or false, ReplicatedStorage }) do
+		for _, m in ipairs(root and root:GetChildren() or {}) do
+			if m:IsA("Model") and not m:FindFirstChild("VehicleSeat") then
+				local hum, hrp = m:FindFirstChildOfClass("Humanoid"), m:FindFirstChild("HumanoidRootPart")
+				if hum and hrp and hrp:IsA("BasePart") and hum.Health > 0 then
+					out[#out + 1] = { Name = m.Name, Pos = hrp.Position }
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function GroundFruits()
+	local names = {}
+	for _, v in ipairs(workspace:GetChildren()) do
+		if string.match(v.Name, "Fruit%s*$") and (v:IsA("Tool") or v:IsA("Model")) and v:FindFirstChild("Handle") then
+			local real = v:GetAttribute("OriginalName")
+			local name = type(real) == "string" and real ~= "" and (string.match(real, "^(.-)%-") or real)
+				or string.match(v.Name, "^(.-)%s*Fruit%s*$")
+			names[#names + 1] = (name and name ~= "") and name or "Fruit"
+		end
+	end
+	return names
+end
+
+local SwordAt, SwordUp = nil, false
+local function SwordDealerUp()
+	if CurrentSea() ~= 2 then return false end
+	if SwordAt and os.clock() - SwordAt < 60 then return SwordUp end
+	SwordAt = os.clock()
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local commF = remotes and remotes:FindFirstChild("CommF_")
+	if not commF then return false end
+	local done, res = false, nil
+	task.spawn(function()
+		local ok, r = pcall(commF.InvokeServer, commF, "LegendarySwordDealer", "1")
+		done, res = true, ok and r
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < 5 do task.wait(0.05) end
+	SwordUp = res and true or false
+	return SwordUp
+end
+
+local CASTLE = Vector3.new(-5541, 314, -2961)
+
+local function ScanHere()
+	local sea, mobs, fruits, out = CurrentSea(), AliveMobs(), GroundFruits(), {}
+	local map = workspace:FindFirstChild("Map")
+	local sky = Lighting:FindFirstChildOfClass("Sky")
+	local moon = sky and tostring(sky.MoonTextureId) or ""
+	local night = Lighting.ClockTime >= 18 or Lighting.ClockTime < 5
+
+	for _, e in ipairs(EVENTS) do
+		local here, detail = false, "Alive"
+		if e.Names then
+			for _, m in ipairs(mobs) do
+				if table.find(e.Names, m.Name) then here = true break end
+			end
+		elseif e.Island then
+			here = map ~= nil and map:FindFirstChild(e.Island) ~= nil
+		elseif e.Moon then
+			here = string.find(moon, e.Moon, 1, true) ~= nil and (night or not e.NightOnly)
+		elseif e.Sword then
+			here = SwordDealerUp()
+		elseif e.Raid then
+			for _, m in ipairs(mobs) do
+				if (m.Pos - CASTLE).Magnitude < 1000 then here = true break end
+			end
+		elseif e.Fruit then
+			here = #fruits > 0
+			local s = string.gsub(table.concat(fruits, ", "), "[^%w ',&%.%-]", "")
+			if s ~= "" then detail = string.sub(s, 1, 60) end
+		end
+		if here then out[#out + 1] = { n = e.Api, s = detail, z = sea } end
+	end
+	return out
+end
+
+--------------------------------------------------------------------------
+-- API: Session -> report this server -> List -> Join
+--------------------------------------------------------------------------
+local Api = {
+	Base = "https://nighthub.site",
+	Offset = 0,
+	Seq = 0,
+	CoolUntil = 0,
+	Busy = false,
+}
+
+local WHY = {
+	http = "Your executor has no request function",
+	offline = "Server finder is offline or sent a bad reply",
+	key = "Premium key is wrong or expired, using free mode",
+	banned = "Server finder banned this account for 24 hours",
+	ip = "Too many users on your network, try again in a few minutes",
+	slow = "Rate limited, wait 30 seconds",
+	cool = "Rate limited, wait 30 seconds",
+	poison = "This server's report was not accepted, try again in 1 minute",
+	job = "Server finder lost this server, try again in 1 minute",
+	gone = "Server expired, or your hourly join limit is used up",
+	limit = "Hourly join limit reached (free: about 120)",
+	same = "You are already in this server",
+	premium = "Server is too new for free mode",
+	token = "Session expired, try again",
+	seq = "Requests out of order, try again",
+	hash = "Signature check failed, try again",
+	clock = "Clock out of sync, try again",
+}
+
+-- pause for this many seconds after these errors instead of hammering the API
+local BACKOFF = { slow = 30, cool = 30, poison = 60, job = 60, ip = 180, banned = 3600 }
+
+local function Why(code, detail)
+	local text = WHY[code or ""] or ("Server finder error: " .. tostring(code))
+	return detail and (text .. " (" .. detail .. ")") or text
+end
+
+local function Sender()
+	return (syn and syn.request) or (http and http.request) or http_request or request
+end
+
+local function Now()
+	return string.format("%d", math.floor(DateTime.now().UnixTimestamp + Api.Offset))
+end
+
+-- returns response table | nil, error code, detail
+function Api.Send(url, headers, body)
+	local send = Sender()
+	if type(send) ~= "function" then return nil, "http" end
+	headers["X-NH-Client"] = "BF1"
+	headers["Content-Type"] = "text/plain"
+	local ok, res = pcall(send, { Url = url, Method = "POST", Headers = headers, Body = body })
+	if not ok or type(res) ~= "table" then return nil, "offline", string.sub(tostring(res), 1, 80) end
+	local good, data = pcall(HttpService.JSONDecode, HttpService, res.Body or "")
+	if not good or type(data) ~= "table" then return nil, "offline", "HTTP " .. tostring(res.StatusCode) end
+	if data.code == "clock" and tonumber(data.t) then
+		Api.Offset = tonumber(data.t) - DateTime.now().UnixTimestamp
+	end
+	return data
+end
+
+function Api.Start()
+	local hwid = ""
+	if gethwid then
+		local ok, id = pcall(gethwid)
+		if ok and id then hwid = tostring(id) end
+	end
+	local code, detail
+	for _ = 1, 3 do
+		local ts = Now()
+		local body = Crypto.Seal(Crypto.AppKey, HttpService:JSONEncode({
+			u = tostring(LocalPlayer.UserId),
+			p = tostring(game.PlaceId),
+			j = game.JobId,
+			n = Crypto.Random(16),
+			k = Config.Key,
+			h = hwid,
+		}))
+		local res
+		res, code, detail = Api.Send(Api.Base .. "/BF/Servers/Session", {
+			["X-NH-Ts"] = ts,
+			["X-NH-Sig"] = Crypto.Hmac(Crypto.AppKey, "S|" .. ts .. "|" .. body),
+		}, body)
+		if not res then return nil, code, detail end
+		if res.ok then
+			local s = Crypto.Open(Crypto.AppKey, res.d)
+			if type(s) ~= "table" or not s.token or not s.key then return nil, "offline", "bad session" end
+			Api.Token, Api.SessionKey, Api.Seq, Api.PostedAt = tostring(s.token), tostring(s.key), 0, nil
+			return true
+		end
+		code = res.code or "offline"
+		if code == "key" and Config.Key ~= "" then
+			Config.Key = ""
+			App.KeyRejected = true
+		elseif code ~= "clock" then
+			return nil, code
+		end
+	end
+	return nil, code
+end
+
+local function CallOnce(path, payload, server)
+	if not Api.Token then
+		local ok, code, detail = Api.Start()
+		if not ok then return nil, code, detail end
+	end
+	Api.Seq = Api.Seq + 1
+	local token, key, seq, ts = Api.Token, Api.SessionKey, string.format("%d", Api.Seq), Now()
+	local body = Crypto.Seal(key, HttpService:JSONEncode(payload))
+	local hash = Crypto.Hmac(key, table.concat({ "POST", path, ts, seq, server or "", Crypto.ShaHex(body) }, "|"))
+	local url = Api.Base .. path .. "?token=" .. token .. "&hash=" .. hash
+	if server then url = url .. "&server=" .. server end
+	local res, code, detail = Api.Send(url, { ["X-NH-Ts"] = ts, ["X-NH-Seq"] = seq }, body)
+	if not res then return nil, code, detail end
+	if not res.ok then return nil, tostring(res.code or "offline") end
+	local data = Crypto.Open(key, res.d)
+	return type(data) == "table" and data or {}
+end
+
+-- the sequence number must increase, so requests are sent one at a time
+function Api.Call(path, payload, server)
+	while Api.Busy do task.wait(0.05) end
+	Api.Busy = true
+	local ok, res, code, detail = pcall(function()
+		local r, c, d = CallOnce(path, payload, server)
+		if not r and (c == "token" or c == "seq" or c == "hash" or c == "clock") then
+			if c ~= "clock" then Api.Token = nil end
+			r, c, d = CallOnce(path, payload, server)
+		end
+		return r, c, d
+	end)
+	Api.Busy = false
+	if not ok then return nil, "offline", string.sub(tostring(res), 1, 80) end
+	if not res and BACKOFF[code] then Api.CoolUntil = os.clock() + BACKOFF[code] end
+	return res, code, detail
+end
+
+function Api.Report()
+	local res, code, detail = Api.Call("/BF/Servers", {
+		j = game.JobId, pl = #Players:GetPlayers(), mx = Players.MaxPlayers, b = ScanHere(),
+	})
+	if not res then return nil, code, detail end
+	Api.PostedAt = os.clock()
+	return true
+end
+
+function Api.List(names)
+	for try = 1, 2 do
+		local res, code, detail = Api.Call("/BF/Servers/List", { q = names })
+		if not res then return nil, code, detail end
+		local list, poisoned = type(res.list) == "table" and res.list or {}, false
+		for _, v in ipairs(list) do
+			if v.st == nil then poisoned = true break end
+		end
+		if not poisoned then return list end
+		-- a missing st means our report was not seen: report again, then retry once
+		if try == 1 then
+			local ok, c, d = Api.Report()
+			if not ok then return nil, c, d end
+		end
+	end
+	Api.CoolUntil = os.clock() + BACKOFF.poison
+	return nil, "poison"
+end
+
+-- returns entries, error code, detail (keeps what was already fetched if a later request fails)
+function Api.FetchAll()
+	local out, seen = {}, {}
+	if not Api.Token or not Api.PostedAt or os.clock() - Api.PostedAt > 40 then
+		local ok, code, detail = Api.Report()
+		if not ok then return out, code, detail end
+	end
+	for first = 1, #EVENTS, 12 do -- the API accepts at most 12 names per request
+		local names = {}
+		for i = first, math.min(first + 11, #EVENTS) do names[#names + 1] = EVENTS[i].Api end
+		local list, code, detail = Api.List(names)
+		if not list then return out, code, detail end
+		for _, v in ipairs(list) do
+			local event = EventByApi[string.lower(tostring(v.b))]
+			local id = tostring(v.b) .. "|" .. tostring(v.s)
+			if event and v.s ~= nil and not seen[id] then
+				seen[id] = true
+				local st = type(v.st) == "string" and v.st ~= "Alive" and v.st ~= "" and v.st or nil
+				out[#out + 1] = {
+					Event = event,
+					Ref = tostring(v.s),
+					Detail = st and string.sub(st, 1, 80),
+					Players = math.floor(tonumber(v.pl) or 0),
+					Max = math.floor(tonumber(v.mx) or 12),
+					Sea = math.floor(tonumber(v.z) or 0),
+					Born = os.clock() - (tonumber(v.age) or 0),
+				}
+			end
+		end
+	end
+	return out
+end
+
+-- trades a list reference for a JobId
+function Api.Resolve(ref)
+	local res, code, detail = Api.Call("/BF/Servers/Join", {
+		s = ref, u = tostring(LocalPlayer.UserId), pn = LocalPlayer.DisplayName,
+	}, ref)
+	if not res then return nil, code, detail end
+	local job = res.j
+	if type(job) ~= "string" or not string.match(job, "^%x+%-%x+%-%x+%-%x+%-%x+$") then
+		return nil, "offline", "invalid JobId"
+	end
+	return job
+end
+
+--------------------------------------------------------------------------
+-- Interface
+--------------------------------------------------------------------------
+local State = {
+	List = {}, Pick = "All", Busy = false, Joining = nil, NextAt = 0,
+	OnlySea = false, HideFull = false, Auto = true,
+}
+
+local C = {
+	glass = Color3.fromRGB(22, 26, 40),
+	white = Color3.fromRGB(255, 255, 255),
+	text = Color3.fromRGB(244, 246, 255),
+	sub = Color3.fromRGB(184, 192, 216),
+	dim = Color3.fromRGB(136, 144, 168),
+	a1 = Color3.fromRGB(96, 196, 255),
+	a2 = Color3.fromRGB(168, 124, 255),
+	g1 = Color3.fromRGB(72, 224, 170),
+	g2 = Color3.fromRGB(86, 190, 255),
+	gold1 = Color3.fromRGB(255, 220, 128),
+	gold2 = Color3.fromRGB(255, 160, 96),
+	red1 = Color3.fromRGB(255, 108, 128),
+	red2 = Color3.fromRGB(220, 72, 160),
+	off = Color3.fromRGB(150, 158, 180),
+	ink = Color3.fromRGB(14, 18, 30),
+}
+local GRAD = {
+	accent = { C.a1, C.a2 },
+	ok = { C.g1, C.g2 },
+	busy = { C.a1, C.a2 },
+	warn = { C.gold1, C.gold2 },
+	error = { C.red1, C.red2 },
+	off = { C.off, C.off },
+}
+local FONT, FONT_B = Enum.Font.GothamMedium, Enum.Font.GothamBold
+
+local function New(class, props)
+	local inst = Instance.new(class)
+	for k, v in pairs(props) do
+		if k ~= "Parent" then inst[k] = v end
+	end
+	if props.Parent then inst.Parent = props.Parent end
+	return inst
+end
+
+local function Corner(p, r)
+	return New("UICorner", { CornerRadius = r and UDim.new(0, r) or UDim.new(1, 0), Parent = p })
+end
+
+local function Colors(g) return ColorSequence.new(g[1], g[2]) end
+
+local function Grad(p, g, rotation)
+	return New("UIGradient", { Color = Colors(g), Rotation = rotation or 0, Parent = p })
+end
+
+local function GlassStroke(p, k)
+	local s = New("UIStroke", { Color = C.white, Thickness = 1.2, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = p })
+	New("UIGradient", {
+		Rotation = 45,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1 - 0.55 * k),
+			NumberSequenceKeypoint.new(0.5, 1 - 0.12 * k),
+			NumberSequenceKeypoint.new(1, 1 - 0.35 * k),
+		}),
+		Parent = s,
+	})
+	return s
+end
+
+local function Label(props)
+	props.BackgroundTransparency = 1
+	props.Font = props.Font or FONT
+	props.TextColor3 = props.TextColor3 or C.text
+	props.TextSize = props.TextSize or 13
+	props.TextXAlignment = props.TextXAlignment or Enum.TextXAlignment.Left
+	props.TextTruncate = Enum.TextTruncate.AtEnd
+	return New("TextLabel", props)
+end
+
+local function Tw(obj, t, goal)
+	TweenService:Create(obj, TweenInfo.new(t, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), goal):Play()
+end
+
+local function Hover(btn, normal, over)
+	btn.MouseEnter:Connect(function() Tw(btn, 0.15, { BackgroundTransparency = over }) end)
+	btn.MouseLeave:Connect(function() Tw(btn, 0.15, { BackgroundTransparency = normal }) end)
+end
+
+local parent
+pcall(function() if gethui then parent = gethui() end end)
+if not parent then pcall(function() parent = game:GetService("CoreGui") end) end
+parent = parent or LocalPlayer:WaitForChild("PlayerGui")
+
+local gui = New("ScreenGui", {
+	Name = "RJRServerHop", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 60,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = parent,
+})
+
+function App.Destroy()
+	App.Alive = false
+	for _, c in ipairs(App.Conns) do pcall(function() c:Disconnect() end) end
+	pcall(function() gui:Destroy() end)
+	if genv.RJRServerHop == App then genv.RJRServerHop = nil end
+end
+
+local root = New("Frame", { Name = "Root", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = gui })
+
+-- dragging, clamped to the screen
+local function Draggable(handle, target, onClick)
+	local active, startIn, startPos, moved
+	On(handle.InputBegan, function(input)
+		local kind = input.UserInputType
+		if kind ~= Enum.UserInputType.MouseButton1 and kind ~= Enum.UserInputType.Touch then return end
+		local size, anchor = target.AbsoluteSize, target.AnchorPoint
+		local abs = target.AbsolutePosition - root.AbsolutePosition
+		active, startIn, moved = input, input.Position, false
+		startPos = Vector2.new(abs.X + size.X * anchor.X, abs.Y + size.Y * anchor.Y)
+		local ended
+		ended = input.Changed:Connect(function()
+			local st = input.UserInputState
+			if st ~= Enum.UserInputState.End and st ~= Enum.UserInputState.Cancel then return end
+			ended:Disconnect()
+			if active ~= input then return end
+			active = nil
+			if onClick and not moved then onClick() end
+		end)
+	end)
+	On(UIS.InputChanged, function(input)
+		if not active then return end
+		local mouse = input.UserInputType == Enum.UserInputType.MouseMovement
+			and active.UserInputType == Enum.UserInputType.MouseButton1
+		if not mouse and input ~= active then return end
+		local d = input.Position - startIn
+		if not moved and Vector2.new(d.X, d.Y).Magnitude < 6 then return end
+		moved = true
+		local vp, size, anchor = root.AbsoluteSize, target.AbsoluteSize, target.AnchorPoint
+		local minX, minY = size.X * anchor.X, size.Y * anchor.Y
+		target.Position = UDim2.fromOffset(
+			math.clamp(startPos.X + d.X, minX, math.max(minX, vp.X - size.X * (1 - anchor.X))),
+			math.clamp(startPos.Y + d.Y, minY, math.max(minY, vp.Y - size.Y * (1 - anchor.Y))))
+	end)
+end
+
+local W, H, SIDE = 740, 440, 196
+
+local holder = New("Frame", {
+	Name = "Holder", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+	Size = UDim2.fromOffset(W, H), BackgroundTransparency = 1, Parent = root,
+})
+local scale = New("UIScale", { Parent = holder })
+local function Fit()
+	local vp = root.AbsoluteSize
+	if vp.X < 50 or vp.Y < 50 then return end
+	scale.Scale = math.clamp(math.min((vp.X - 20) / W, (vp.Y - 20) / H), 0.4, 1)
+end
+On(root:GetPropertyChangedSignal("AbsoluteSize"), function()
+	Fit()
+	holder.Position = UDim2.fromScale(0.5, 0.5)
+end)
+Fit()
+
+New("ImageLabel", {
+	Name = "Shadow", Image = "rbxassetid://6014261993", ScaleType = Enum.ScaleType.Slice,
+	SliceCenter = Rect.new(49, 49, 450, 450), ImageColor3 = Color3.new(0, 0, 0), ImageTransparency = 0.4,
+	BackgroundTransparency = 1, Size = UDim2.new(1, 60, 1, 60), Position = UDim2.fromOffset(-30, -22),
+	ZIndex = 0, Parent = holder,
+})
+
+local win = New("Frame", {
+	Name = "Window", Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.glass, BackgroundTransparency = 0.12,
+	BorderSizePixel = 0, ClipsDescendants = true, Active = true, Parent = holder,
+})
+Corner(win, 18)
+Grad(win, { C.white, Color3.fromRGB(200, 205, 255) }, 120)
+GlassStroke(win, 1)
+
+local sheen = New("Frame", {
+	Name = "Sheen", Size = UDim2.new(1, 0, 0.42, 0), BackgroundColor3 = C.white, BorderSizePixel = 0, Parent = win,
+})
+Corner(sheen, 18)
+New("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(0.9, 1), Parent = sheen })
+
+-- title bar
+local bar = New("Frame", { Name = "Bar", Size = UDim2.new(1, 0, 0, 50), BackgroundTransparency = 1, Active = true, ZIndex = 3, Parent = win })
+Label({ Text = "Server List", Font = FONT_B, TextSize = 17, Size = UDim2.fromOffset(120, 50), Position = UDim2.fromOffset(20, 0), ZIndex = 4, Parent = bar })
+local seaLabel = Label({ Text = "", TextSize = 12, TextColor3 = C.sub, Size = UDim2.new(1, -SIDE - 196, 0, 50), Position = UDim2.fromOffset(SIDE + 24, 1), ZIndex = 4, Parent = bar })
+
+local function BarButton(text, x, w)
+	local b = New("TextButton", {
+		Text = text, Font = FONT_B, TextSize = w and 13 or 15, TextColor3 = C.text, AutoButtonColor = false,
+		Size = UDim2.fromOffset(w or 30, 30), Position = UDim2.new(1, x, 0.5, -15),
+		BackgroundColor3 = C.white, BackgroundTransparency = 0.9, BorderSizePixel = 0, ZIndex = 4, Parent = bar,
+	})
+	Corner(b)
+	GlassStroke(b, 0.7)
+	Hover(b, 0.9, 0.78)
+	return b
+end
+local closeBtn = BarButton("×", -46)
+local minBtn = BarButton("–", -84)
+local refreshBtn = BarButton("Refresh", -164, 72)
+Draggable(bar, holder)
+
+-- categories
+local side = New("ScrollingFrame", {
+	Name = "Side", Size = UDim2.new(0, SIDE, 1, -94), Position = UDim2.fromOffset(12, 52), BackgroundTransparency = 1,
+	BorderSizePixel = 0, ScrollBarThickness = 2, ScrollBarImageColor3 = C.white, ScrollBarImageTransparency = 0.6,
+	CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 3, Parent = win,
+})
+New("UIPadding", { PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 8), Parent = side })
+New("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = side })
+
+local Render
+local cats, order = {}, 0
+local function NextOrder() order = order + 1 return order end
+
+local function Category(key, text)
+	local b = New("TextButton", {
+		Name = key, Text = "", AutoButtonColor = false, Size = UDim2.new(1, 0, 0, 30), LayoutOrder = NextOrder(),
+		BackgroundColor3 = C.white, BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 3, Parent = side,
+	})
+	Corner(b, 10)
+	local name = Label({ Text = text, TextColor3 = C.sub, Size = UDim2.new(1, -46, 1, 0), Position = UDim2.fromOffset(10, 0), ZIndex = 4, Parent = b })
+	local count = Label({ Text = "", TextSize = 12, TextColor3 = C.dim, TextXAlignment = Enum.TextXAlignment.Right, Size = UDim2.new(0, 34, 1, 0), Position = UDim2.new(1, -42, 0, 0), ZIndex = 4, Parent = b })
+	cats[key] = { Button = b, Name = name, Count = count }
+	b.MouseButton1Click:Connect(function()
+		State.Pick = key
+		Render(true)
+	end)
+end
+
+local function SideTitle(text)
+	local l = Label({ Text = text, Font = FONT_B, TextSize = 12, Size = UDim2.new(1, 0, 0, 24), LayoutOrder = NextOrder(), ZIndex = 3, Parent = side })
+	New("UIPadding", { PaddingLeft = UDim.new(0, 10), Parent = l })
+	Grad(l, GRAD.accent)
+end
+
+Category("All", "All")
+for _, g in ipairs({ { "Island", "Islands / Events" }, { "Boss", "Bosses" } }) do
+	SideTitle(g[2])
+	for _, e in ipairs(EVENTS) do
+		if e.Group == g[1] then Category(e.Api, e.Title) end
+	end
+end
+
+-- filters and list
+local LEFT = SIDE + 20
+local filters = New("Frame", { Size = UDim2.new(1, -LEFT - 16, 0, 28), Position = UDim2.fromOffset(LEFT, 52), BackgroundTransparency = 1, ZIndex = 3, Parent = win })
+New("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder, Parent = filters })
+
+local function Chip(text, width, key, index)
+	local b = New("TextButton", {
+		Text = text, Font = FONT, TextSize = 12, AutoButtonColor = false, Size = UDim2.fromOffset(width, 28), LayoutOrder = index,
+		BackgroundColor3 = C.white, BorderSizePixel = 0, ZIndex = 3, Parent = filters,
+	})
+	Corner(b)
+	GlassStroke(b, 0.6)
+	local function Paint()
+		Tw(b, 0.15, { BackgroundTransparency = State[key] and 0.76 or 0.95, TextColor3 = State[key] and C.text or C.dim })
+	end
+	b.MouseButton1Click:Connect(function()
+		State[key] = not State[key]
+		Paint()
+		if key == "Auto" then State.NextAt = os.clock() + math.max(15, Config.Refresh) end
+		Render()
+	end)
+	Paint()
+end
+Chip("Current sea only", 116, "OnlySea", 1)
+Chip("Hide full", 74, "HideFull", 2)
+Chip("Auto refresh", 94, "Auto", 3)
+local nextLabel = Label({ Text = "", TextSize = 12, TextColor3 = C.dim, Size = UDim2.fromOffset(120, 28), LayoutOrder = 4, ZIndex = 3, Parent = filters })
+
+local listFrame = New("ScrollingFrame", {
+	Name = "List", Size = UDim2.new(1, -LEFT - 8, 1, -130), Position = UDim2.fromOffset(LEFT, 88), BackgroundTransparency = 1,
+	BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.white, ScrollBarImageTransparency = 0.6,
+	CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 3, Parent = win,
+})
+New("UIPadding", { PaddingLeft = UDim.new(0, 1), PaddingRight = UDim.new(0, 9), PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 8), Parent = listFrame })
+New("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = listFrame })
+
+local emptyLabel = Label({
+	Text = "", TextColor3 = C.sub, TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.new(1, -LEFT - 16, 0, 40),
+	Position = UDim2.new(0, LEFT, 0.5, -10), Visible = false, ZIndex = 4, Parent = win,
+})
+
+-- status line
+local foot = New("Frame", { Size = UDim2.new(1, -40, 0, 34), Position = UDim2.new(0, 20, 1, -38), BackgroundTransparency = 1, ZIndex = 3, Parent = win })
+local dot = New("Frame", { Size = UDim2.fromOffset(8, 8), Position = UDim2.new(0, 0, 0.5, -4), BackgroundColor3 = C.white, BorderSizePixel = 0, ZIndex = 4, Parent = foot })
+Corner(dot)
+local dotGrad = Grad(dot, GRAD.off, 45)
+local statusLabel = Label({ Text = "", TextSize = 12, TextColor3 = C.sub, Size = UDim2.new(1, -18, 1, 0), Position = UDim2.fromOffset(18, 0), ZIndex = 4, Parent = foot })
+
+local function Status(text, kind)
+	if not App.Alive then return end
+	statusLabel.Text = text
+	dotGrad.Color = Colors(GRAD[kind or "off"])
+end
+
+-- floating button shown while minimised
+local float = New("TextButton", {
+	Name = "Open", Text = "Server List", Font = FONT_B, TextSize = 13, TextColor3 = C.text, AutoButtonColor = false, Visible = false,
+	AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 8), Size = UDim2.fromOffset(112, 34),
+	BackgroundColor3 = C.glass, BackgroundTransparency = 0.12, BorderSizePixel = 0, ZIndex = 100, Parent = root,
+})
+Corner(float)
+GlassStroke(float, 1)
+
+local function SetShown(v)
+	holder.Visible = v
+	float.Visible = not v
+end
+Draggable(float, float, function() SetShown(true) end)
+minBtn.MouseButton1Click:Connect(function() SetShown(false) end)
+closeBtn.MouseButton1Click:Connect(App.Destroy)
+On(UIS.InputBegan, function(input, typing)
+	if not typing and input.KeyCode == Config.ToggleKey then SetShown(not holder.Visible) end
+end)
+
+--------------------------------------------------------------------------
+-- List rendering
+--------------------------------------------------------------------------
+local function AgeOf(entry) return os.clock() - entry.Born end
+
+local function AgeText(sec)
+	sec = math.max(0, math.floor(sec))
+	if sec < 60 then return string.format("%ds", sec) end
+	if sec < 3600 then return string.format("%dm %02ds", math.floor(sec / 60), sec % 60) end
+	return string.format("%dh %dm", math.floor(sec / 3600), math.floor(sec % 3600 / 60))
+end
+
+-- teleporting only works within the same sea; allow it when either side is unknown
+local function SameSea(entry, sea) return sea == 0 or entry.Sea == 0 or entry.Sea == sea end
+local function IsFull(entry) return entry.Players >= entry.Max end
+
+local function InfoText(entry)
+	local parts = {}
+	if entry.Detail then parts[#parts + 1] = entry.Detail end
+	if entry.Sea > 0 then parts[#parts + 1] = "Sea " .. entry.Sea end
+	parts[#parts + 1] = "up for " .. AgeText(AgeOf(entry))
+	return table.concat(parts, "  ·  ")
+end
+
+local JoinEntry
+local rows = {}
+
+local function Row(i)
+	if rows[i] then return rows[i] end
+	local f = New("Frame", {
+		Size = UDim2.new(1, 0, 0, 50), LayoutOrder = i, BackgroundColor3 = C.white, BackgroundTransparency = 0.93,
+		BorderSizePixel = 0, ZIndex = 3, Parent = listFrame,
+	})
+	Corner(f, 12)
+	GlassStroke(f, 0.6)
+	local r = { Frame = f }
+	r.Title = Label({ Font = FONT_B, Size = UDim2.new(1, -176, 0, 18), Position = UDim2.fromOffset(14, 8), ZIndex = 4, Parent = f })
+	r.Info = Label({ TextSize = 12, TextColor3 = C.sub, Size = UDim2.new(1, -176, 0, 16), Position = UDim2.fromOffset(14, 27), ZIndex = 4, Parent = f })
+	r.Players = Label({ Font = FONT_B, TextXAlignment = Enum.TextXAlignment.Right, Size = UDim2.new(0, 50, 1, 0), Position = UDim2.new(1, -156, 0, 0), ZIndex = 4, Parent = f })
+	r.Btn = New("TextButton", {
+		Font = FONT_B, TextSize = 12, AutoButtonColor = false, Size = UDim2.fromOffset(84, 30), Position = UDim2.new(1, -96, 0.5, -15),
+		BackgroundColor3 = C.white, BorderSizePixel = 0, ZIndex = 4, Parent = f,
+	})
+	Corner(r.Btn)
+	r.Grad = Grad(r.Btn, GRAD.accent, 20)
+	r.Btn.MouseButton1Click:Connect(function()
+		if r.Entry and r.CanJoin then JoinEntry(r.Entry) end
+	end)
+	rows[i] = r
+	return r
+end
+
+Render = function(toTop)
+	if not App.Alive then return end
+	local sea, counts, total, shown = CurrentSea(), {}, 0, {}
+	for _, e in ipairs(State.List) do
+		if not (State.OnlySea and not SameSea(e, sea)) and not (State.HideFull and IsFull(e)) then
+			total = total + 1
+			counts[e.Event.Api] = (counts[e.Event.Api] or 0) + 1
+			if State.Pick == "All" or State.Pick == e.Event.Api then
+				e.Rank = (SameSea(e, sea) and not IsFull(e)) and 0 or 1
+				shown[#shown + 1] = e
+			end
+		end
+	end
+	-- joinable servers first, then newest to oldest
+	table.sort(shown, function(a, b)
+		if a.Rank ~= b.Rank then return a.Rank < b.Rank end
+		return a.Born > b.Born
+	end)
+
+	seaLabel.Text = (sea > 0 and ("You are in Sea " .. sea .. "  ·  ") or "") .. total .. " servers"
+	for key, c in pairs(cats) do
+		local on, n = State.Pick == key, key == "All" and total or counts[key] or 0
+		c.Count.Text = tostring(n)
+		c.Button.BackgroundTransparency = on and 0.82 or 1
+		c.Name.TextColor3 = on and C.text or (n > 0 and C.sub or C.dim)
+		c.Count.TextColor3 = n > 0 and C.a1 or C.dim
+	end
+
+	local n = math.min(#shown, Config.MaxRows)
+	for i = 1, math.max(n, #rows) do
+		local e = shown[i]
+		if i <= n then
+			local r = Row(i)
+			local same, full = SameSea(e, sea), IsFull(e)
+			r.Entry, r.CanJoin = e, same and not full and not State.Joining
+			r.Title.Text = e.Event.Title
+			r.Info.Text = InfoText(e)
+			r.Players.Text = e.Players .. "/" .. e.Max
+			r.Players.TextColor3 = full and C.red1 or C.text
+			r.Btn.Text = State.Joining == e and "Joining" or full and "Full" or not same and "Other sea" or "Join"
+			r.Btn.TextColor3 = r.CanJoin and C.ink or C.sub
+			r.Btn.BackgroundTransparency = r.CanJoin and 0 or 0.88
+			r.Grad.Color = Colors(r.CanJoin and GRAD.accent or GRAD.off)
+			r.Frame.Visible = true
+		elseif rows[i] then
+			rows[i].Frame.Visible = false
+			rows[i].Entry = nil
+		end
+	end
+	emptyLabel.Visible = n == 0
+	emptyLabel.Text = State.Busy and "Loading..." or "No servers right now"
+	if toTop then listFrame.CanvasPosition = Vector2.new(0, 0) end
+end
+
+--------------------------------------------------------------------------
+-- Refresh / join
+--------------------------------------------------------------------------
+local function CoolLeft() return math.ceil(Api.CoolUntil - os.clock()) end
+
+local function Refresh()
+	if State.Busy or State.Joining then return end
+	if CoolLeft() > 0 then
+		Status(string.format("Cooling down, try again in %ds", CoolLeft()), "warn")
+		return
+	end
+	State.Busy = true
+	Status("Loading server list...", "busy")
+	Render()
+	local ok, list, code, detail = pcall(Api.FetchAll)
+	State.Busy = false
+	if not App.Alive then return end
+	State.NextAt = math.max(os.clock() + math.max(15, Config.Refresh), Api.CoolUntil)
+	if not ok then
+		list, code, detail = {}, "offline", string.sub(tostring(list), 1, 80)
+	end
+	if #list > 0 or not code then State.List = list end
+	Render()
+	if State.Joining then return end
+	if code then
+		Status(Why(code, detail), "error")
+	elseif App.KeyRejected then
+		App.KeyRejected = nil
+		Status(WHY.key, "warn")
+	else
+		Status("Updated, " .. #list .. " servers", "ok")
+	end
+end
+refreshBtn.MouseButton1Click:Connect(function() task.spawn(Refresh) end)
+
+local queued = false
+local function QueueSelf()
+	local queue = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+	if queued or not queue or not isfile then return end
+	local ok, found = pcall(isfile, Config.File)
+	if ok and found then
+		queued = pcall(queue, string.format("loadstring(readfile(%q))()", Config.File))
+	end
+end
+
+local teleportError
+On(TeleportService.TeleportInitFailed, function(player, result)
+	if player == LocalPlayer then teleportError = result and result.Name or "unknown reason" end
+end)
+
+-- on success the player has already left, so the return value is the failure reason
+local function DoJoin(entry)
+	local job, code, detail = Api.Resolve(entry.Ref)
+	if code == "premium" then
+		local left = math.ceil(math.max(1, 11 - AgeOf(entry)))
+		Status(string.format("Fresh server, free mode waits %ds", left), "warn")
+		task.wait(left)
+		if not App.Alive then return end
+		job, code, detail = Api.Resolve(entry.Ref)
+	end
+	if not job then
+		if code == "gone" then
+			local i = table.find(State.List, entry)
+			if i then table.remove(State.List, i) end
+		end
+		return Why(code, detail)
+	end
+	if job == game.JobId then return WHY.same end
+
+	QueueSelf()
+	Status("Teleporting to " .. entry.Event.Title .. "  " .. string.sub(job, 1, 8), "busy")
+	teleportError = nil
+	task.spawn(function()
+		local browser = ReplicatedStorage:FindFirstChild("__ServerBrowser")
+		if browser then
+			pcall(browser.InvokeServer, browser, "teleport", job)
+		else
+			pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, job, LocalPlayer)
+		end
+	end)
+	local t0 = os.clock()
+	while App.Alive and not teleportError and os.clock() - t0 < 20 do task.wait(0.1) end
+	if teleportError then
+		pcall(function() game:GetService("GuiService"):ClearError() end)
+		return "Teleport failed: " .. teleportError
+	end
+	return "No teleport after 20s, the server may be full or closed"
+end
+
+JoinEntry = function(entry)
+	if State.Joining then return end
+	if CoolLeft() > 0 then
+		Status(string.format("Cooling down, try again in %ds", CoolLeft()), "warn")
+		return
+	end
+	State.Joining = entry
+	Status("Getting JobId for " .. entry.Event.Title, "busy")
+	Render()
+	task.spawn(function()
+		local ok, reason = pcall(DoJoin, entry)
+		State.Joining = nil
+		if not App.Alive then return end
+		Status(ok and reason or ("Error: " .. string.sub(tostring(reason), 1, 80)), "error")
+		Render()
+	end)
+end
+
+-- update ages every second and auto refresh (no requests while minimised)
+task.spawn(function()
+	Render()
+	Refresh()
+	while App.Alive do
+		task.wait(1)
+		if App.Alive and holder.Visible then
+			for _, r in ipairs(rows) do
+				if r.Entry and r.Frame.Visible then r.Info.Text = InfoText(r.Entry) end
+			end
+			local left = math.ceil(math.max(State.NextAt, Api.CoolUntil) - os.clock())
+			nextLabel.Text = (State.Auto and not State.Busy and left > 0) and ("Refresh in " .. left .. "s") or ""
+			if State.Auto and left <= 0 then task.spawn(Refresh) end
+		end
+	end
+end)
